@@ -272,11 +272,51 @@ const s3 = new S3Client({
 
 function isInvalidOrDemoDevotion(data) {
   if (!data) return true;
-  if (!data.title || !data.body) return true;
-  const text = `${data.title} ${data.body}`;
-  return text.includes("Mode demo aktif") ||
-         text.includes("Tambahkan DEEPSEEK_API_KEY") ||
-         data.isDemoPlaceholder === true;
+  if (data.isDemoPlaceholder === true) return true;
+  if (data.status && String(data.status).toLowerCase() === 'draft') return true;
+  const title = String(data.title || '').trim();
+  const bodyOrDesc = String(data.body || data.description || data.excerpt || '').trim();
+  if (!title || !bodyOrDesc) return true;
+  const text = `${title} ${bodyOrDesc} ${data.description || ''}`.toLowerCase();
+  const markers = [
+    'mode demo aktif',
+    'tambahkan api key',
+    'deepseek_api_key',
+    'gemini_api_key',
+    'openai_api_key',
+    'openrouter_api_key',
+    'renungan belum tersedia',
+  ];
+  return markers.some(m => text.includes(m));
+}
+
+function toJakartaDateStr(isoOrDate) {
+  if (!isoOrDate) return null;
+  const d = isoOrDate instanceof Date ? isoOrDate : new Date(isoOrDate);
+  if (isNaN(d.getTime())) return null;
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Jakarta',
+    year: 'numeric', month: '2-digit', day: '2-digit',
+  }).format(d);
+}
+
+function normalizePodcastImageUrl(url, fallbackR2Key) {
+  const appUrl = 'https://www.gracedaily.my.id';
+  const isForbidden = (u) => !u || /\/api\/admin\/generate-image|\/hero\/|podcasts\/cover\.(jpg|png)/i.test(u);
+  let target = !isForbidden(url) ? url : `${appUrl}/api/media/public?key=${encodeURIComponent(fallbackR2Key)}&aspect=1:1`;
+  if (!target.startsWith('http')) {
+    target = `${appUrl}${target.startsWith('/') ? '' : '/'}${target}`;
+  }
+  try {
+    const parsed = new URL(target);
+    if (parsed.pathname.includes('/api/media/public')) {
+      parsed.searchParams.delete('t');
+      parsed.searchParams.set('aspect', '1:1');
+    }
+    return parsed.toString();
+  } catch {
+    return target;
+  }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -857,160 +897,85 @@ async function run() {
   const tempDir = path.join(__dirname, 'temp');
   await fs.mkdir(tempDir, { recursive: true });
 
-  // ── Fetch source content from Firestore ──────────────────────────────────
-  console.log('[Firestore] Fetching daily devotion from daily_devotions...');
+  // ── Fetch source content (R2 05:00 WIB authoritative first, then Firestore) ──
+  console.log(`[R2] Checking authoritative 05:00 devotion devotions/golden-${todayStr}-05.json...`);
   let devData = null;
 
-  if (db) {
-    // 1. Direct doc ID lookups (golden-YYYY-MM-DD-05, golden-YYYY-MM-DD-00, YYYY-MM-DD)
-    const docCandidates = [`golden-${todayStr}-05`, `golden-${todayStr}-00`, todayStr];
-    for (const candidateId of docCandidates) {
-      try {
-        const docSnap = await db.collection('daily_devotions').doc(candidateId).get();
-        if (docSnap.exists) {
-          devData = docSnap.data();
-          console.log(`[Firestore] Devotion found via doc ID "${candidateId}"`);
-          break;
-        }
-      } catch (docErr) {
-        console.warn(`[Firestore] Direct lookup for ${candidateId} failed:`, docErr.message);
-      }
-    }
+  const primaryR2Dev = await downloadR2Json(`devotions/golden-${todayStr}-05.json`);
+  if (primaryR2Dev && !isInvalidOrDemoDevotion(primaryR2Dev)) {
+    devData = primaryR2Dev;
+    console.log(`[R2] ✅ Devotion found via devotions/golden-${todayStr}-05.json: "${devData.title}"`);
+  } else if (primaryR2Dev) {
+    console.warn(`[R2] ⚠️ Ignored invalid/demo devotion in devotions/golden-${todayStr}-05.json`);
+  }
 
-    // 2. Query by dateId
-    if (!devData) {
-      try {
-        const qSnap = await db.collection('daily_devotions')
-          .where('dateId', '==', todayStr)
-          .limit(1)
-          .get();
-        if (!qSnap.empty) {
-          devData = qSnap.docs[0].data();
-          console.log(`[Firestore] Devotion found via dateId query "${todayStr}"`);
+  if (!devData && db) {
+    console.log('[Firestore] Fetching 05:00 daily devotion from daily_devotions...');
+    const candidateId = `golden-${todayStr}-05`;
+    try {
+      const docSnap = await db.collection('daily_devotions').doc(candidateId).get();
+      if (docSnap.exists) {
+        const candidate = docSnap.data();
+        if (!isInvalidOrDemoDevotion(candidate)) {
+          devData = candidate;
+          console.log(`[Firestore] ✅ Devotion found via doc ID "${candidateId}": "${devData.title}"`);
+        } else {
+          console.warn(`[Firestore] ⚠️ Ignored demo/placeholder devotion "${candidateId}".`);
         }
-      } catch (qErr) {
-        console.warn('[Firestore] Query by dateId failed:', qErr.message);
       }
-    }
-
-    // 3. Query by contentDayKey
-    if (!devData) {
-      try {
-        const qSnap = await db.collection('daily_devotions')
-          .where('contentDayKey', '==', todayStr)
-          .limit(1)
-          .get();
-        if (!qSnap.empty) {
-          devData = qSnap.docs[0].data();
-          console.log(`[Firestore] Devotion found via contentDayKey query "${todayStr}"`);
-        }
-      } catch (qErr) {
-        console.warn('[Firestore] Query by contentDayKey failed:', qErr.message);
-      }
-    }
-
-    // 4. Fallback scan without index dependency
-    if (!devData) {
-      try {
-        const devSnap = await db.collection('daily_devotions')
-          .orderBy('generatedAt', 'desc')
-          .limit(20)
-          .get();
-
-        if (!devSnap.empty) {
-          const match = devSnap.docs.find(d => {
-            const data = d.data();
-            const key = data.contentDayKey || data.dateId || d.id;
-            return key.includes(todayStr);
-          });
-          if (match) devData = match.data();
-        }
-      } catch (scanErr) {
-        console.warn('[Firestore] Scan fallback error:', scanErr.message);
-      }
+    } catch (docErr) {
+      console.warn(`[Firestore] Direct lookup for ${candidateId} failed:`, docErr.message);
     }
   }
 
-  if (devData && isInvalidOrDemoDevotion(devData)) {
-    console.warn(`[Firestore] ⚠️ Devotion in Firestore is a demo/placeholder ("${devData.title}"). Ignoring and falling back to R2...`);
-    devData = null;
-  }
-
-  if (devData) {
-    console.log(`[Firestore] ✅ Devotion found: "${devData.title}"`);
-  } else {
-    console.log(`[Firestore] ⚠️  No devotion found for ${todayStr}. Trying Cloudflare R2 fallback...`);
-    const r2Candidates = [
-      `devotions/golden-${todayStr}-05.json`,
-      `devotions/golden-${todayStr}-00.json`,
-      `devotions/${todayStr}.json`,
-      `devotions/latest.json`
-    ];
-    for (const r2Key of r2Candidates) {
-      const item = await downloadR2Json(r2Key);
-      if (item && item.title) {
-        devData = item;
-        console.log(`[R2 Fallback] ✅ Devotion found via R2 "${r2Key}": "${devData.title}"`);
-        break;
-      }
-    }
-    if (!devData) {
-      try {
-        const bulkList = await downloadR2Json('backup/renungan.json');
-        if (Array.isArray(bulkList)) {
-          const match = bulkList.find(d => {
-            const key = String(d.contentDayKey || d.dateId || d.id || '');
-            return key.includes(todayStr);
-          });
-          if (match) {
-            devData = match;
-            console.log(`[R2 Fallback] ✅ Devotion found via R2 bulk renungan.json: "${devData.title}"`);
-          }
-        }
-      } catch (e) {
-        console.warn('[R2 Fallback] Bulk renungan.json fetch failed:', e.message);
-      }
-    }
+  if (!devData) {
+    console.log(`[Devotion] ❌ No valid published 05:00 devotion found for ${todayStr}. Skipping devotion episode.`);
   }
 
   let blogData = null;
   let blogDocId = null;
-  if (db) {
-    console.log('[Firestore] Fetching blog post from blog_posts...');
+  console.log('[R2] Checking authoritative articles/index.json for blog post...');
+  try {
+    const articlesIndex = await downloadR2Json('articles/index.json');
+    if (Array.isArray(articlesIndex)) {
+      const match = articlesIndex.find(a => {
+        if (!a) return false;
+        if (a.contentDayKey === todayStr) return true;
+        return toJakartaDateStr(a.createdAt || a.publishedAt) === todayStr;
+      });
+      if (match) {
+        const fullArticle = await downloadR2Json(`articles/${match.id}.json`) || match;
+        if (!isInvalidOrDemoDevotion(fullArticle)) {
+          blogData = fullArticle;
+          blogDocId = fullArticle.id || match.id;
+          console.log(`[R2] ✅ Blog found via articles/index.json: "${blogData.title}"`);
+        }
+      }
+    }
+  } catch (e) {
+    console.warn('[R2] articles/index.json fetch failed:', e.message);
+  }
+
+  if (!blogData && db) {
+    console.log('[Firestore] Checking blog_posts fallback...');
     try {
       const blogSnap = await db.collection('blog_posts')
         .where('contentDayKey', '==', todayStr)
         .limit(1)
         .get();
       if (!blogSnap.empty) {
-        blogData = blogSnap.docs[0].data();
-        blogDocId = blogSnap.docs[0].id;
+        const candidate = blogSnap.docs[0].data();
+        const img = candidate.bannerUrl || candidate.imageUrl || '';
+        if (!isInvalidOrDemoDevotion(candidate) && !img.includes('/api/admin/generate-image')) {
+          blogData = candidate;
+          blogDocId = blogSnap.docs[0].id;
+          console.log(`[Firestore] ✅ Blog found: "${blogData.title}"`);
+        } else {
+          console.warn(`[Firestore] ⚠️ Ignored blog without real banner or invalid content.`);
+        }
       }
     } catch (blogErr) {
       console.warn('[Firestore] Blog lookup failed:', blogErr.message);
-    }
-  }
-
-  if (blogData) {
-    console.log(`[Firestore] ✅ Blog found: "${blogData.title}"`);
-  } else {
-    console.log(`[Firestore] ⚠️  No blog post found for ${todayStr}. Trying Cloudflare R2 fallback...`);
-    try {
-      const articlesIndex = await downloadR2Json('articles/index.json');
-      if (Array.isArray(articlesIndex)) {
-        const match = articlesIndex.find(a => {
-          const key = String(a.contentDayKey || a.autoRunKey || a.createdAt || a.id || '');
-          return key.includes(todayStr);
-        });
-        if (match) {
-          const fullArticle = await downloadR2Json(`articles/${match.id}.json`) || match;
-          blogData = fullArticle;
-          blogDocId = fullArticle.id || match.id;
-          console.log(`[R2 Fallback] ✅ Blog found via R2 articles/index.json: "${blogData.title}"`);
-        }
-      }
-    } catch (e) {
-      console.warn('[R2 Fallback] articles/index.json fetch failed:', e.message);
     }
   }
 
@@ -1117,7 +1082,7 @@ async function run() {
             audioKey: r2Key,
             duration: estimateDuration(spokenText),
             createdAt: new Date().toISOString(),
-            imageUrl: devData.bannerUrl || devData.imageUrl || null,
+            imageUrl: normalizePodcastImageUrl(devData.bannerUrl || devData.imageUrl, `daily-banners/golden-${todayStr}-05.webp`),
             lang: lang.code,
           });
 
@@ -1189,7 +1154,7 @@ async function run() {
             audioKey: r2Key,
             duration: estimateDuration(spokenText),
             createdAt: new Date().toISOString(),
-            imageUrl: blogData.imageUrl || null,
+            imageUrl: normalizePodcastImageUrl(blogData.bannerUrl || blogData.imageUrl, `blog-banners/${blogDocId}.webp`),
             lang: lang.code,
           });
 
@@ -1210,9 +1175,9 @@ async function run() {
         console.log(`[${lang.code}] Updating RSS feed...`);
         const existingItems = await downloadPodcastIndex(lang.jsonFile);
 
-        // Merge: remove existing items with same IDs, put new ones first
+        // Merge: remove existing items with same IDs AND filter out any legacy demo/invalid items
         const newIds = new Set(newItems.map(i => i.id));
-        const filtered = existingItems.filter(i => !newIds.has(i.id));
+        const filtered = existingItems.filter(i => !newIds.has(i.id) && !isInvalidOrDemoDevotion(i));
         const merged = [...newItems, ...filtered];
 
         // Sort by pubDate descending
