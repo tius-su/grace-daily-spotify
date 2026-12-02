@@ -818,6 +818,7 @@ function generateRssXml(items, langConfig) {
     </item>`).join('\n');
 
   return `<?xml version="1.0" encoding="UTF-8"?>
+<!-- gd-cf-v2 -->
 <rss version="2.0"
      xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd"
      xmlns:content="http://purl.org/rss/1.0/modules/content/"
@@ -897,7 +898,7 @@ async function run() {
   const tempDir = path.join(__dirname, 'temp');
   await fs.mkdir(tempDir, { recursive: true });
 
-  // ── Fetch source content (R2 05:00 WIB authoritative first, then Firestore) ──
+  // ── Fetch source content (Cloudflare R2 + D1 ONLY — zero Firebase) ──
   console.log(`[R2] Checking authoritative 05:00 devotion devotions/golden-${todayStr}-05.json...`);
   let devData = null;
 
@@ -909,27 +910,8 @@ async function run() {
     console.warn(`[R2] ⚠️ Ignored invalid/demo devotion in devotions/golden-${todayStr}-05.json`);
   }
 
-  if (!devData && db) {
-    console.log('[Firestore] Fetching 05:00 daily devotion from daily_devotions...');
-    const candidateId = `golden-${todayStr}-05`;
-    try {
-      const docSnap = await db.collection('daily_devotions').doc(candidateId).get();
-      if (docSnap.exists) {
-        const candidate = docSnap.data();
-        if (!isInvalidOrDemoDevotion(candidate)) {
-          devData = candidate;
-          console.log(`[Firestore] ✅ Devotion found via doc ID "${candidateId}": "${devData.title}"`);
-        } else {
-          console.warn(`[Firestore] ⚠️ Ignored demo/placeholder devotion "${candidateId}".`);
-        }
-      }
-    } catch (docErr) {
-      console.warn(`[Firestore] Direct lookup for ${candidateId} failed:`, docErr.message);
-    }
-  }
-
   if (!devData) {
-    console.log(`[Devotion] ❌ No valid published 05:00 devotion found for ${todayStr}. Skipping devotion episode.`);
+    console.log(`[Devotion] ❌ No valid published 05:00 devotion found in R2 for ${todayStr}. Skipping devotion episode.`);
   }
 
   let blogData = null;
@@ -954,29 +936,6 @@ async function run() {
     }
   } catch (e) {
     console.warn('[R2] articles/index.json fetch failed:', e.message);
-  }
-
-  if (!blogData && db) {
-    console.log('[Firestore] Checking blog_posts fallback...');
-    try {
-      const blogSnap = await db.collection('blog_posts')
-        .where('contentDayKey', '==', todayStr)
-        .limit(1)
-        .get();
-      if (!blogSnap.empty) {
-        const candidate = blogSnap.docs[0].data();
-        const img = candidate.bannerUrl || candidate.imageUrl || '';
-        if (!isInvalidOrDemoDevotion(candidate) && !img.includes('/api/admin/generate-image')) {
-          blogData = candidate;
-          blogDocId = blogSnap.docs[0].id;
-          console.log(`[Firestore] ✅ Blog found: "${blogData.title}"`);
-        } else {
-          console.warn(`[Firestore] ⚠️ Ignored blog without real banner or invalid content.`);
-        }
-      }
-    } catch (blogErr) {
-      console.warn('[Firestore] Blog lookup failed:', blogErr.message);
-    }
   }
 
   if (!devData && !blogData) {
