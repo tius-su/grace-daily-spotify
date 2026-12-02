@@ -818,7 +818,6 @@ function generateRssXml(items, langConfig) {
     </item>`).join('\n');
 
   return `<?xml version="1.0" encoding="UTF-8"?>
-<!-- gd-cf-v2 -->
 <rss version="2.0"
      xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd"
      xmlns:content="http://purl.org/rss/1.0/modules/content/"
