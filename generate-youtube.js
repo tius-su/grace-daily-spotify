@@ -304,164 +304,101 @@ async function downloadR2Json(r2Key) {
 // 6. FIREBASE & R2 DATA FETCHERS
 // ─────────────────────────────────────────────────────────────────────────────
 
+function toJakartaDateStr(isoOrDate) {
+  if (!isoOrDate) return null;
+  const d = isoOrDate instanceof Date ? isoOrDate : new Date(isoOrDate);
+  if (isNaN(d.getTime())) return null;
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Jakarta',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(d);
+}
+
+function isBlockedStaticBanner(url) {
+  if (!url || typeof url !== 'string') return true;
+  return /\/api\/admin\/generate-image|\/hero\/|logo\.png|cover\.(jpg|png)|Grace-Daily\.jpg|graced-logo\.jpg/i.test(url);
+}
+
+async function prepareYoutubeBannerImage(candidates, fallbackR2Key, outputJpgPath) {
+  const validUrls = candidates.filter(u => !isBlockedStaticBanner(u));
+  if (fallbackR2Key) {
+    validUrls.push(`https://www.gracedaily.my.id/api/media/public?key=${encodeURIComponent(fallbackR2Key)}&aspect=1:1`);
+  }
+
+  for (const rawUrl of validUrls) {
+    try {
+      let url = rawUrl.startsWith('/') ? `https://www.gracedaily.my.id${rawUrl}` : rawUrl;
+      if (url.includes('/api/media/public')) {
+        const parsed = new URL(url);
+        parsed.searchParams.delete('t');
+        parsed.searchParams.set('aspect', '1:1');
+        url = parsed.toString();
+      }
+
+      const resp = await fetch(url);
+      if (!resp.ok) continue;
+      let buf = Buffer.from(await resp.arrayBuffer());
+      const head = buf.subarray(0, 200).toString('utf8').trimStart();
+      if (head.startsWith('<svg') || head.startsWith('<?xml')) {
+        const match = buf.toString('utf8').match(/data:image\/[a-zA-Z0-9+.-]+;base64,([A-Za-z0-9+/=]+)/);
+        if (!match) continue;
+        buf = Buffer.from(match[1], 'base64');
+      }
+
+      await sharp(buf)
+        .resize(1280, 720, { fit: 'cover', position: 'center' })
+        .jpeg({ quality: 90 })
+        .toFile(outputJpgPath);
+
+      console.log(`[Banner] ✅ Prepared 1280x720 real banner from ${url}`);
+      return outputJpgPath;
+    } catch (e) {
+      console.warn(`[Banner] Candidate failed (${rawUrl}): ${e.message}`);
+    }
+  }
+
+  throw new Error('Banner artikel asli tidak ditemukan atau gagal diunduh (fallback logo statis diblokir).');
+}
+
 /**
- * Robust devotion finder with Firestore candidates, queries, and Cloudflare R2 fallback.
+ * Fetch 05:00 WIB published devotion from Cloudflare R2 (zero Firebase).
  */
 async function fetchDevotion(dateStr) {
-  if (db) {
-    // 1. Direct doc ID lookups (golden-YYYY-MM-DD-05, golden-YYYY-MM-DD-00, YYYY-MM-DD)
-    const docCandidates = [`golden-${dateStr}-05`, `golden-${dateStr}-00`, dateStr];
-    for (const candidateId of docCandidates) {
-      try {
-        const doc = await db.collection('daily_devotions').doc(candidateId).get();
-        if (doc.exists) {
-          const data = doc.data();
-          if (!isInvalidOrDemoDevotion(data)) {
-            console.log(`[Firestore] Devotion found via doc ID "${candidateId}"`);
-            return data;
-          } else {
-            console.warn(`[Firestore] Devotion "${candidateId}" is demo placeholder. Skipping...`);
-          }
-        }
-      } catch (err) {
-        console.warn(`[Firestore] Direct lookup for ${candidateId} failed:`, err.message);
-      }
-    }
-
-    // 2. Query by dateId
-    try {
-      const snap = await db.collection('daily_devotions')
-        .where('dateId', '==', dateStr)
-        .limit(1)
-        .get();
-      if (!snap.empty) {
-        const data = snap.docs[0].data();
-        if (!isInvalidOrDemoDevotion(data)) {
-          console.log(`[Firestore] Devotion found via dateId "${dateStr}"`);
-          return data;
-        }
-      }
-    } catch (err) {
-      console.warn('[Firestore] Query by dateId failed:', err.message);
-    }
-
-    // 3. Query by contentDayKey
-    try {
-      const snap = await db.collection('daily_devotions')
-        .where('contentDayKey', '==', dateStr)
-        .limit(1)
-        .get();
-      if (!snap.empty) {
-        const data = snap.docs[0].data();
-        if (!isInvalidOrDemoDevotion(data)) {
-          console.log(`[Firestore] Devotion found via contentDayKey "${dateStr}"`);
-          return data;
-        }
-      }
-    } catch (err) {
-      console.warn('[Firestore] Query by contentDayKey failed:', err.message);
-    }
-
-    // 4. Scan latest 20 devotions without composite index dependency
-    try {
-      const snap = await db.collection('daily_devotions')
-        .orderBy('generatedAt', 'desc')
-        .limit(20)
-        .get();
-      if (!snap.empty) {
-        const match = snap.docs.find(d => {
-          const data = d.data();
-          const key = data.contentDayKey || data.dateId || d.id;
-          return key.includes(dateStr) && !isInvalidOrDemoDevotion(data);
-        });
-        if (match) {
-          console.log(`[Firestore] Devotion found via scan match: "${match.id}"`);
-          return match.data();
-        }
-      }
-    } catch (err) {
-      console.warn('[Firestore] Devotions scan failed:', err.message);
-    }
+  const r2Key = `devotions/golden-${dateStr}-05.json`;
+  const item = await downloadR2Json(r2Key);
+  if (item && item.title && !isInvalidOrDemoDevotion(item)) {
+    console.log(`[R2] ✅ Devotion found via "${r2Key}": "${item.title}"`);
+    return item;
   }
-
-  // 5. Cloudflare R2 Fallback
-  console.log(`[Firestore] ⚠️ No valid devotion found in Firestore for ${dateStr}. Trying Cloudflare R2 fallback...`);
-  const r2Candidates = [
-    `devotions/golden-${dateStr}-05.json`,
-    `devotions/golden-${dateStr}-00.json`,
-    `devotions/${dateStr}.json`,
-    `devotions/latest.json`
-  ];
-  for (const r2Key of r2Candidates) {
-    const item = await downloadR2Json(r2Key);
-    if (item && item.title && !isInvalidOrDemoDevotion(item)) {
-      console.log(`[R2 Fallback] ✅ Devotion found via R2 "${r2Key}": "${item.title}"`);
-      return item;
-    }
-  }
-
-  try {
-    const bulkList = await downloadR2Json('backup/renungan.json');
-    if (Array.isArray(bulkList)) {
-      const match = bulkList.find(d => {
-        const key = String(d.contentDayKey || d.dateId || d.id || '');
-        return key.includes(dateStr) && !isInvalidOrDemoDevotion(d);
-      });
-      if (match) {
-        console.log(`[R2 Fallback] ✅ Devotion found via R2 bulk renungan.json: "${match.title}"`);
-        return match;
-      }
-    }
-  } catch (e) {
-    console.warn('[R2 Fallback] Bulk renungan.json fetch failed:', e.message);
-  }
-
+  console.warn(`[R2] ⚠️ No valid 05:00 devotion found in "${r2Key}".`);
   return null;
 }
 
 async function fetchBlogPosts(dateStr) {
-  let posts = [];
-  if (db) {
-    try {
-      const snapshot = await db.collection('blog_posts')
-        .where('contentDayKey', '==', dateStr)
-        .limit(5)
-        .get();
-      if (!snapshot.empty) {
-        snapshot.forEach(doc => {
-          const data = doc.data();
-          if (data.status === 'published' || !data.status) {
-            posts.push({ id: doc.id, ...data });
-          }
-        });
-      }
-    } catch (e) {
-      console.warn('[Firestore] fetchBlogPosts query failed:', e.message);
-    }
-  }
-
-  // Fallback via R2 if Firestore returned empty
-  if (posts.length === 0) {
-    try {
-      const articlesIndex = await downloadR2Json('articles/index.json');
-      if (Array.isArray(articlesIndex)) {
-        const matches = articlesIndex.filter(a => {
-          const key = String(a.contentDayKey || a.autoRunKey || a.createdAt || a.id || '');
-          return key.includes(dateStr);
-        });
-        for (const m of matches) {
-          const fullArticle = await downloadR2Json(`articles/${m.id}.json`) || m;
+  const posts = [];
+  try {
+    const articlesIndex = await downloadR2Json('articles/index.json');
+    if (Array.isArray(articlesIndex)) {
+      const matches = articlesIndex.filter(a => {
+        if (!a) return false;
+        if (a.contentDayKey === dateStr) return true;
+        return toJakartaDateStr(a.createdAt || a.publishedAt) === dateStr;
+      });
+      for (const m of matches) {
+        const fullArticle = await downloadR2Json(`articles/${m.id}.json`) || m;
+        if (fullArticle && !isInvalidOrDemoDevotion(fullArticle)) {
           posts.push(fullArticle);
         }
-        if (posts.length > 0) {
-          console.log(`[R2 Fallback] ✅ Found ${posts.length} blog post(s) via R2 articles`);
-        }
       }
-    } catch (e) {
-      console.warn('[R2 Fallback] fetchBlogPosts via R2 failed:', e.message);
+      if (posts.length > 0) {
+        console.log(`[R2] ✅ Found ${posts.length} blog post(s) via R2 articles/index.json`);
+      }
     }
+  } catch (e) {
+    console.warn('[R2] fetchBlogPosts via R2 failed:', e.message);
   }
-
   return posts;
 }
 
@@ -522,8 +459,8 @@ function mixAndCreateVideo(imagePath, ttsPath, bgMusicPath, outputPath) {
 // 8. PLATFORM UPLOAD FUNCTIONS
 // ─────────────────────────────────────────────────────────────────────────────
 
-/** Upload video to YouTube */
-async function uploadToYouTube(videoPath, title, description) {
+/** Upload video to YouTube and set custom 16:9 article banner thumbnail */
+async function uploadToYouTube(videoPath, title, description, thumbnailPath) {
   console.log(`[YouTube] Uploading: "${title}"`);
   const res = await youtube.videos.insert({
     part: 'snippet,status',
@@ -542,8 +479,22 @@ async function uploadToYouTube(videoPath, title, description) {
     },
     media: { body: createReadStream(videoPath) },
   });
-  const ytUrl = `https://www.youtube.com/watch?v=${res.data.id}`;
+  const videoId = res.data.id;
+  const ytUrl = `https://www.youtube.com/watch?v=${videoId}`;
   console.log(`[YouTube] ✅ Uploaded: ${ytUrl}`);
+
+  if (thumbnailPath && existsSync(thumbnailPath)) {
+    try {
+      await youtube.thumbnails.set({
+        videoId,
+        media: { mimeType: 'image/jpeg', body: createReadStream(thumbnailPath) },
+      });
+      console.log(`[YouTube] ✅ Custom banner thumbnail set for ${videoId}`);
+    } catch (thumbErr) {
+      console.warn(`[YouTube] ⚠️ Failed setting thumbnail for ${videoId}: ${thumbErr.message}`);
+    }
+  }
+
   return ytUrl;
 }
 
@@ -801,21 +752,14 @@ async function main() {
       await synthesizeTtsWithRetry('id-ID-GadisNeural', cleanText, tempTtsPath);
       console.log('[Devotion] Speech synthesis complete.');
 
-      // Resolve background image (custom banner or fallback logo)
-      let videoImagePath = localImagePath;
-      let devotionImgDownloaded = false;
+      // Resolve real article banner image (static logo fallback blocked!)
       const tempImagePath = path.join(tempDir, `devotion-${dateStr}.jpg`);
-      if (devotion.bannerUrl || devotion.imageUrl) {
-        try {
-          await downloadFileFromUrl(devotion.bannerUrl || devotion.imageUrl, tempImagePath);
-          videoImagePath = tempImagePath;
-          devotionImgDownloaded = true;
-          console.log('[Devotion] Custom banner downloaded.');
-        } catch (e) {
-          console.warn('⚠️ Custom banner download failed — using fallback logo.');
-        }
-      }
-      if (!videoImagePath) throw new Error('No background image found (logo/banner).');
+      const videoImagePath = await prepareYoutubeBannerImage(
+        [devotion.bannerUrl, devotion.imageUrl],
+        `daily-banners/golden-${dateStr}-05.webp`,
+        tempImagePath
+      );
+      const devotionImgDownloaded = true;
 
       // Generate video
       const tempVideoPath = path.join(tempDir, `devotion-${dateStr}.mp4`);
@@ -834,7 +778,7 @@ async function main() {
         `${devotion.verseText || ''}\n\n${cleanBody.substring(0, 500)}\n\n` +
         `Baca renungan lengkap & artikel Kristen setiap hari:\n👉 https://gracedaily.my.id\n\n` +
         `#renunganharian #alkitab #kristen #gracedaily #devotional`;
-      const ytUrl = await uploadToYouTube(tempVideoPath, `${title} - ${dateIndoStr}`, ytDesc);
+      const ytUrl = await uploadToYouTube(tempVideoPath, `${title} - ${dateIndoStr}`, ytDesc, videoImagePath);
 
       const successEntry = { type: 'Renungan', title: devotion.title, ytUrl, r2Url: r2VideoUrl };
 
@@ -900,20 +844,13 @@ async function main() {
           await synthesizeTtsWithRetry('id-ID-ArdiNeural', cleanText, tempTtsPath);
           console.log('[Blog] Speech synthesis complete.');
 
-          let videoImagePath = localImagePath;
-          let blogImgDownloaded = false;
           const tempImagePath = path.join(tempDir, `blog-${article.id}.jpg`);
-          if (article.imageUrl) {
-            try {
-              await downloadFileFromUrl(article.imageUrl, tempImagePath);
-              videoImagePath = tempImagePath;
-              blogImgDownloaded = true;
-              console.log('[Blog] Banner image downloaded.');
-            } catch (e) {
-              console.warn('⚠️ Blog banner download failed — using fallback logo.');
-            }
-          }
-          if (!videoImagePath) throw new Error('No background image found (logo/banner).');
+          const videoImagePath = await prepareYoutubeBannerImage(
+            [article.bannerUrl, article.imageUrl, article.illustrationUrl],
+            `blog-banners/${article.id}.webp`,
+            tempImagePath
+          );
+          const blogImgDownloaded = true;
 
           const tempVideoPath = path.join(tempDir, `blog-${article.id}.mp4`);
           const mixSuccess = mixAndCreateVideo(videoImagePath, tempTtsPath, bgMusicFile, tempVideoPath);
@@ -929,7 +866,7 @@ async function main() {
           const ytDesc = `${title}\n\n${article.excerpt || ''}\n\n` +
             `Baca artikel selengkapnya:\n👉 https://gracedaily.my.id/blog/${article.id}\n\n` +
             `#renunganharian #artikelkristen #alkitab #kristen #gracedaily`;
-          const ytUrl = await uploadToYouTube(tempVideoPath, `${title} - ${dateIndoStr}`, ytDesc);
+          const ytUrl = await uploadToYouTube(tempVideoPath, `${title} - ${dateIndoStr}`, ytDesc, videoImagePath);
 
           const successEntry = { type: 'Artikel Blog', title: article.title, ytUrl, r2Url: r2VideoUrl };
 
